@@ -42,9 +42,28 @@ CHISTES = [
 # Código base (sin modificar)
 # ════════════════════════════════════════════════════════════════════
 
+def _leer_fuente_base(ruta):
+    """Lee agente_base.py. En Android (Chaquopy) el código vive dentro del APK y
+    no existe como archivo suelto, así que se pide al cargador de módulos."""
+    try:
+        with open(ruta, encoding='utf-8') as f:
+            return f.read()
+    except OSError:
+        pass
+    try:
+        return __loader__.get_data(ruta).decode('utf-8')
+    except Exception:
+        pass
+    import importlib.util
+    spec = importlib.util.find_spec('agente_base')
+    fuente = spec.loader.get_source('agente_base') if spec and spec.loader else None
+    if fuente is None:
+        raise FileNotFoundError('No se encontró agente_base.py dentro de la app')
+    return fuente
+
+
 def cargar_agente_base(ruta):
-    with open(ruta, encoding='utf-8') as f:
-        fuente = f.read()
+    fuente = _leer_fuente_base(ruta)
     arbol = ast.parse(fuente, filename=ruta)
     arbol.body = [n for n in arbol.body
                   if isinstance(n, (ast.Import, ast.ImportFrom, ast.FunctionDef))]
