@@ -92,7 +92,7 @@ def dividir_oraciones(texto):
     oraciones = []
     for parte in partes:
         parte = re.sub(r'\s+', ' ', parte).strip(' -•·▪●\t')
-        if len(parte.split()) < 5:
+        if len(parte.split()) < 5 or es_ruido(parte):
             continue
         if len(parte) > 450:                       # oraciones muy largas
             trozo = parte.split()
@@ -105,33 +105,134 @@ def dividir_oraciones(texto):
     return oraciones
 
 
+# Líneas que no son contenido: pies de figura, paginación, referencias, enlaces…
+PATRON_RUIDO = re.compile(
+    r'^(fig(ura)?\.?|tabla|imagen|ilustraci[oó]n|gr[aá]fic[oa]|ver|v[eé]ase|p[aá]g(ina)?\.?|'
+    r'unidad|cap[ií]tulo|tema|m[oó]dulo|semana|sesi[oó]n|fuente|referencias?|bibliograf[ií]a|'
+    r'elaborado por|autor(es)?|fecha|docente|profesor|alumno|matr[ií]cula|grupo)\b[^.]{0,80}$',
+    re.I)
+
+
+def es_ruido(linea):
+    linea = linea.strip()
+    if PATRON_RUIDO.match(linea) and len(linea.split()) <= 12:
+        return True
+    if re.search(r'https?://|www\.|@\w+\.\w', linea):
+        return True
+    letras = sum(c.isalpha() for c in linea)
+    return letras < len(linea) * 0.55              # tablas de números, códigos, basura de OCR
+
+
 PATRON_DOS_PUNTOS = re.compile(
     r'^([A-Za-zÁÉÍÓÚÑáéíóúñ0-9][^:]{1,55}?)\s*(?::|\s[–—-]\s)\s*(.{12,320})$')
 PATRON_ES = re.compile(
-    r'^(?:(?:El|La|Los|Las|Un|Una)\s+)?([A-ZÁÉÍÓÚÑ][\wáéíóúñ ]{1,45}?)\s+'
-    r'(?:es|son|se define como|se conoce como|consiste en|se refiere a)\s+'
+    r'^(?:(?:El|La|Los|Las|Un|Una)\s+)?([A-ZÁÉÍÓÚÑ][\wáéíóúñ/ ]{1,45}?)\s+'
+    r'(?:es|son|se define como|se conoce como|consiste en|consisten en|se refiere a|'
+    r'se entiende como|representa|representan)\s+'
     r'(.{12,260})$')
+# «El análisis costo/beneficio compara…», «Un SIE proporciona…»: sujeto + verbo de función
+VERBOS_FUNCION = (
+    'permite|permiten|proporciona|proporcionan|apoya|apoyan|compara|comparan|sirve para|'
+    'sirven para|se encarga de|se encargan de|se utiliza para|se utilizan para|se usa para|'
+    'se usan para|ayuda a|ayudan a|tiene como objetivo|tienen como objetivo|busca|buscan|mide|'
+    'miden|identifica|identifican|describe|describen|establece|establecen|garantiza|garantizan|'
+    'protege|protegen|almacena|almacenan|controla|controlan|gestiona|gestionan|evalúa|evalúan|'
+    'determina|determinan|regula|regulan|transforma|transforman|produce|producen|contiene|'
+    'contienen|está formad[oa] por|están formad[oa]s por|se compone de|se componen de|'
+    'consta de|constan de|se divide en|se dividen en|se clasifica en|se clasifican en|'
+    'se caracteriza por|se caracterizan por')
+PATRON_FUNCION = re.compile(
+    r'^(?:El|La|Los|Las|Un|Una)\s+([\wáéíóúñÁÉÍÓÚÑ/()\- ]{2,60}?)\s+'
+    r'(' + VERBOS_FUNCION + r')\s+(.{10,260})$')
+NO_TERMINO = set(sin_acentos("""
+ejemplo ejemplos nota notas importante recuerda objetivo objetivos fuente fuentes segun ver
+figura fig tabla imagen unidad tema capitulo pregunta preguntas respuesta respuestas conclusion
+conclusiones introduccion resumen caracteristicas ventajas desventajas tipos pasos actividad
+actividades tarea instrucciones observacion observaciones definicion concepto conceptos
+importancia funciones elementos componentes etapas fases clasificacion caso casos esto eso
+esta este estos estas ello donde cuando porque pero ademas tambien asi luego primero segundo
+tercero finalmente nombre fecha grupo materia docente profesor alumno total
+""").split())
+
+
+ENCABEZADOS = set(sin_acentos('''
+ventas total totales cantidad precio costo monto importe valor valores fecha mes dia ano
+nombre descripcion definicion significado concepto respuesta resultado porcentaje unidades
+''').split())
+NO_SUSTANTIVO = set(sin_acentos('''
+mejor mejores peor peores mayor mayores menor menores mismo misma mismos mismas primero primera
+primeros primeras ultimo ultima ultimos ultimas siguiente siguientes principal principales nuevo
+nueva nuevos nuevas gran grandes buen buena buenos buenas mal mala malos malas demas resto
+anterior anteriores posterior posteriores propio propia propios propias unico unica cierto cierta
+''').split())
+
+
+def termino_valido(termino):
+    """Descarta «términos» que en realidad son etiquetas, verbos o frases."""
+    t = sin_acentos(termino.lower()).strip(' .')
+    pal = t.split()
+    if not pal or len(pal) > 6 or len(termino) > 60:
+        return False
+    if pal[0] in NO_TERMINO or t in NO_TERMINO:
+        return False
+    if pal[0] in STOP or re.search(r'\d{3,}', t):
+        return False
+    if len(pal) == 1 and re.search(r'(ar|er|ir)$', pal[0]) and len(pal[0]) > 4:
+        return False                               # verbos sueltos: «Evaluar», «Proponer»
+    if re.search(r'\b(es|son|fue|era|seran?|esta|estan|tiene|tienen|hay)$', t):
+        return False
+    return True
+
+
+def _mayuscula(texto):
+    texto = texto.strip()
+    return texto[0].upper() + texto[1:] if texto else texto
 
 
 def extraer_definiciones(lineas):
-    """Busca líneas tipo 'Término: definición' o 'X es ...'."""
+    """Busca 'Término: definición', 'X es …' y 'El X permite …'."""
     tarjetas = []
     for linea in lineas:
         linea = re.sub(r'\s+', ' ', linea).strip(' -•·▪●\t')
-        for patron in (PATRON_DOS_PUNTOS, PATRON_ES):
+        if es_ruido(linea):
+            continue
+        for patron in (PATRON_DOS_PUNTOS, PATRON_ES, PATRON_FUNCION):
             m = patron.match(linea)
-            if m:
-                termino = re.sub(r'^(el|la|los|las|un|una|unos|unas)\s+', '',
-                                 m.group(1).strip(' .'), flags=re.I)
+            if not m:
+                continue
+            termino = re.sub(r'^(el|la|los|las|un|una|unos|unas)\s+', '',
+                             m.group(1).strip(' .'), flags=re.I)
+            if patron is PATRON_FUNCION:
+                definicion = m.group(2) + ' ' + m.group(3).strip()
+            else:
                 definicion = m.group(2).strip()
-                internos = {'el', 'la', 'los', 'las', 'un', 'una'}
-                if patron is PATRON_ES and internos & set(termino.lower().split()[1:]):
-                    break                       # p. ej. título pegado al texto
-                if 1 <= len(termino.split()) <= 6 and len(definicion.split()) >= 3:
-                    tarjetas.append((termino[0].upper() + termino[1:],
-                                     definicion[0].upper() + definicion[1:]))
+            internos = {'el', 'la', 'los', 'las', 'un', 'una'}
+            pal_t = termino.lower().split()
+            sueltos = [p for i, p in enumerate(pal_t[1:], 1)
+                       if p in internos and pal_t[i - 1] not in ('de', 'a', 'en', 'por', 'con')]
+            if patron is not PATRON_DOS_PUNTOS and sueltos:
+                break                           # p. ej. título pegado al texto
+            if patron is PATRON_DOS_PUNTOS and len(definicion.split()) < 4:
                 break
+            if termino_valido(termino) and len(definicion.split()) >= 3:
+                tarjetas.append((_mayuscula(termino), _mayuscula(definicion)))
+            break
     return tarjetas
+
+
+def tarjeta_valida(termino, definicion):
+    """Para pares sacados de tablas (Word, Excel, PowerPoint)."""
+    termino, definicion = str(termino).strip(), str(definicion).strip()
+    if not termino or not definicion or normalizar(termino) == normalizar(definicion):
+        return False
+    if re.fullmatch(r'[\d\s.,:/$%-]+', termino) or re.fullmatch(r'[\d\s.,:/$%-]+', definicion):
+        return False                               # datos numéricos, no conceptos
+    if sum(c.isalpha() for c in definicion) < 4 or len(termino.split()) > 8:
+        return False
+    if len(definicion.split()) < 2 and len(termino.split()) < 2 and \
+            sin_acentos(definicion.lower()) in ENCABEZADOS:
+        return False                               # fila de títulos de una tabla
+    return sin_acentos(termino.lower()).strip(' .:') not in NO_TERMINO
 
 
 def quitar_duplicadas(tarjetas):
@@ -142,6 +243,47 @@ def quitar_duplicadas(tarjetas):
             vistas.add(clave)
             unicas.append((termino, definicion))
     return unicas
+
+
+# ── Concordancia: para cambiar una palabra sin romper la gramática ──
+FEMENINAS = ('ción', 'sión', 'dad', 'tad', 'tud', 'umbre', 'ie', 'ez', 'sis', 'itis')
+
+
+def genero_numero(palabra, articulos=None):
+    """('f'|'m', 's'|'p') usando los artículos vistos en el texto o la terminación."""
+    p = palabra.lower()
+    plural = p.endswith('s') and not p.endswith(('sis', 'us', 'is'))
+    numero = 'p' if plural else 's'
+    visto = articulos.get(raiz(p)) if articulos else None
+    if visto:                      # el género sale del texto; el número, de la palabra
+        return visto[0], numero
+    base = p[:-2] if p.endswith('es') and plural else p[:-1] if plural else p
+    if base.endswith(FEMENINAS) or base.endswith('a') and not base.endswith('ma'):
+        genero = 'f'
+    else:
+        genero = 'm'
+    return genero, numero
+
+
+ARTICULOS = {'el': ('m', 's'), 'del': ('m', 's'), 'al': ('m', 's'), 'un': ('m', 's'),
+             'la': ('f', 's'), 'una': ('f', 's'), 'los': ('m', 'p'), 'unos': ('m', 'p'),
+             'las': ('f', 'p'), 'unas': ('f', 'p')}
+
+
+def articulos_del_texto(texto):
+    """Aprende qué palabras son sustantivos (van después de un artículo o determinante)
+    y su género y número. Devuelve {raíz: (género, número) o None}."""
+    conteo, sustantivos = {}, set()
+    minusculas = texto.lower()
+    for art, pal in re.findall(r'\b(el|la|los|las|un|una|unos|unas|del|al)\s+([a-záéíóúñ]{3,})',
+                               minusculas):
+        conteo.setdefault(raiz(pal), Counter())[ARTICULOS[art]] += 1
+    for pal in re.findall(r'\b(?:su|sus|este|esta|estos|estas|ese|esa|esos|esas|cada|otro|otra|'
+                          r'otros|otras|nuestro|nuestra|dicho|dicha)\s+([a-záéíóúñ]{3,})', minusculas):
+        sustantivos.add(raiz(pal))
+    resultado = {r: None for r in sustantivos}
+    resultado.update({r: c.most_common(1)[0][0] for r, c in conteo.items()})
+    return resultado
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -626,7 +768,8 @@ class Documento:
         self.temas = list(dict.fromkeys(t for t in temas if t))[:40]
         self.oraciones = dividir_oraciones(texto)
         detectadas = extraer_definiciones(texto.splitlines() + self.oraciones)
-        self.tarjetas = quitar_duplicadas(list(tarjetas) + detectadas)
+        validas = [(t, d) for t, d in tarjetas if tarjeta_valida(t, d)]
+        self.tarjetas = quitar_duplicadas(validas + detectadas)
 
 
 def leer_documento(ruta):
@@ -826,7 +969,7 @@ class Biblioteca:
         conteo, forma = Counter(), {}
         for d in docs:
             for p in palabras(d.texto):
-                if es_relevante(p) and len(p) >= 5:
+                if es_relevante(p) and len(p) >= 5 and termino_valido(p):
                     r = raiz(p)
                     conteo[r] += 1
                     forma.setdefault(r, Counter())[p] += 1
@@ -854,22 +997,22 @@ class Biblioteca:
     def tarjetas(self, docs=None):
         docs = docs or self.documentos
         tarjetas = quitar_duplicadas([(t, d) for doc in docs for t, d in doc.tarjetas])
-        if len(tarjetas) < 8:          # complementar con conceptos clave
-            usadas = set()
+        if len(tarjetas) < 6:          # complementar con ideas sobre conceptos clave
+            usadas = {normalizar(d) for _t, d in tarjetas}
             for clave in self.palabras_clave(docs, 25):
-                if any(raiz(clave) == raiz(t) for t, _ in tarjetas):
+                if any(raiz(clave) in {raiz(p) for p in palabras(t)} for t, _ in tarjetas):
                     continue
+                patron = re.compile(r'^(?:(?:el|la|los|las|un|una)\s+)?' + re.escape(clave) +
+                                    r'\b', re.I)
                 for doc in docs:
                     oracion = next((o for o in doc.oraciones
-                                    if re.search(r'\b' + re.escape(clave) + r'\b',
-                                                 o, re.I)
-                                    and 6 <= len(o.split()) <= 45 and o not in usadas
+                                    if patron.search(o) and 6 <= len(o.split()) <= 45
                                     and o not in doc.temas
-                                    and not any(d.lower() in o.lower()
-                                                for _t, d in tarjetas)), None)
+                                    and not any(u in normalizar(o) or normalizar(o) in u
+                                                for u in usadas)), None)
                     if oracion:
-                        usadas.add(oracion)
-                        tarjetas.append((clave.capitalize(), oracion))
+                        usadas.add(normalizar(oracion))
+                        tarjetas.append((_mayuscula(clave), oracion))
                         break
                 if len(tarjetas) >= 25:
                     break
@@ -886,18 +1029,27 @@ class Biblioteca:
         claves = self.palabras_clave(docs, 100)
         defs = quitar_duplicadas([(t, d) for doc in docs for t, d in doc.tarjetas])
         todas = self.tarjetas(docs)
+        articulos = articulos_del_texto('\n'.join(d.texto for d in docs))
         oraciones = list(dict.fromkeys(
-            o for doc in docs for o in doc.oraciones if 8 <= len(o.split()) <= 45))
+            o for doc in docs for o in doc.oraciones
+            if 8 <= len(o.split()) <= 45 and o not in doc.temas
+            and not re.match(r'(seg[uú]n|ejemplo|por ejemplo|como dice|de acuerdo con)\b', o, re.I)
+            and not o.rstrip().endswith('?')))
+        terminos = [t for t, _ in defs if len(t.split()) <= 4]
+        # Para huecos y cambios solo sustantivos: los verbos o adjetivos romperían la frase
+        sustantivos = [k for k in claves if raiz(k) in articulos
+                       and sin_acentos(k.lower()) not in NO_SUSTANTIVO]
 
         presentes = {}
         candidatos = []
         if len(defs) >= 4:
-            candidatos += [('definicion', t) for t, _ in defs]
+            candidatos += [(tipo, t) for t, _ in defs
+                           for tipo in ('definicion', 'afirmacion', 'vf')]
         if defs and len(defs) + len(claves) >= 4:
             candidatos += [('concepto', t) for t, _ in defs]
         for o in oraciones:
-            pres = [k for k in claves if re.search(r'\b' + re.escape(k) + r'\b', o, re.I)]
-            if pres and len(claves) - len(pres) >= 3:
+            pres = self._huecos(o, terminos, sustantivos)
+            if pres:
                 presentes[o] = pres
                 candidatos += [(tipo, o) for tipo in
                                ('completar_opc', 'afirmacion', 'vf', 'completar')]
@@ -912,7 +1064,9 @@ class Biblioteca:
             return []
 
         ctx = {'defs': defs, 'dict_defs': dict(defs), 'todas': base_rel,
-               'dict_todas': {**dict(todas), **dict(defs)}, 'claves': claves, 'presentes': presentes,
+               'dict_todas': {**dict(todas), **dict(defs)}, 'claves': claves,
+               'sustantivos': sustantivos,
+               'terminos': terminos, 'presentes': presentes, 'articulos': articulos,
                'rng': rng, 'dificultad': dificultad}
         vistas, fallos = set(vistas), set(fallos)
         pesos = PESOS.get(dificultad, PESOS['Normal'])
@@ -949,17 +1103,62 @@ class Biblioteca:
                 preguntas.append(pregunta)
         return preguntas
 
-    def _distractores(self, respuesta, presentes, ctx, k):
-        candidatos = [c for c in ctx['claves']
-                      if raiz(c) != raiz(respuesta) and c not in presentes]
-        if len(candidatos) < k:
+    @staticmethod
+    def _huecos(oracion, terminos, claves):
+        """Palabras de la oración que tiene sentido quitar: primero los conceptos
+        definidos (aunque sean de varias palabras), luego palabras clave sueltas.
+        Se evitan las que van entre paréntesis o como complemento («base de datos»)."""
+        sin_parentesis = re.sub(r'\([^)]*\)', lambda m: ' ' * len(m.group(0)), oracion)
+        encontrados = []
+        for termino in sorted(terminos, key=len, reverse=True):
+            m = re.search(r'\b' + re.escape(termino) + r'\b', sin_parentesis, re.I)
+            if m and m.start() > 0 and not any(m.start() < f and m.end() > i
+                                               for _t, i, f in encontrados):
+                encontrados.append((oracion[m.start():m.end()], m.start(), m.end()))
+        for clave in claves:
+            for m in re.finditer(r'\b' + re.escape(clave) + r'\b', sin_parentesis, re.I):
+                antes = sin_parentesis[:m.start()].lower().split()
+                if m.start() == 0 or (antes and antes[-1] in ('de', 'del')):
+                    continue
+                if any(m.start() < f and m.end() > i for _t, i, f in encontrados):
+                    continue
+                encontrados.append((oracion[m.start():m.end()], m.start(), m.end()))
+                break
+        return [(t, i) for t, i, _f in encontrados]
+
+    def _distractores(self, respuesta, oracion, posicion, ctx, k):
+        """Opciones falsas del mismo tipo y que concuerdan en género y número
+        con la palabra que reemplazan (para que la frase siga siendo correcta)."""
+        es_termino = any(normalizar(respuesta) == normalizar(t) for t in ctx['terminos'])
+        if es_termino and len(ctx['terminos']) >= k + 1:
+            pool = list(ctx['terminos'])
+        else:
+            pool = list(ctx['sustantivos'])
+        texto_oracion = normalizar(oracion)
+        pool = [c for c in pool if normalizar(c) != normalizar(respuesta)
+                and raiz(c.split()[0]) != raiz(respuesta.split()[0])
+                and not re.search(r'\b' + re.escape(normalizar(c)) + r'\b', texto_oracion)]
+        previa = oracion[:posicion].lower().split()
+        articulo = ARTICULOS.get(previa[-1]) if previa else None
+        objetivo = articulo or genero_numero(respuesta.split()[0], ctx['articulos'])
+
+        def concuerda(c):
+            g, num = genero_numero(c.split()[0], ctx['articulos'])
+            return (g, num) == objetivo if articulo else num == objetivo[1]
+        pool = [c for c in pool if concuerda(c)]
+        if len(pool) < k:
             return []
         if ctx['dificultad'] == 'Difícil':
-            candidatos.sort(key=lambda c: abs(len(c) - len(respuesta)))
-            candidatos = candidatos[:max(k + 2, 6)]
+            pool.sort(key=lambda c: abs(len(c) - len(respuesta)))
+            pool = pool[:max(k + 2, 6)]
         else:
-            candidatos = candidatos[:40]
-        return ctx['rng'].sample(candidatos, k)
+            pool = pool[:40]
+        elegidos = ctx['rng'].sample(pool, k)
+        if respuesta[:1].isupper():
+            elegidos = [_mayuscula(c) for c in elegidos]
+        elif es_termino:
+            elegidos = [c[0].lower() + c[1:] if not c[:2].isupper() else c for c in elegidos]
+        return elegidos
 
     def _construir(self, candidato, ctx):
         tipo, foco = candidato
@@ -989,7 +1188,8 @@ class Biblioteca:
             definicion = ctx['dict_defs'][foco]
             terminos = [t for t, _ in ctx['defs'] if t != foco]
             usados = {raiz(x) for x in terminos + [foco]}
-            terminos += [k.capitalize() for k in ctx['claves'] if raiz(k) not in usados]
+            if len(terminos) < 3:
+                terminos += [k.capitalize() for k in ctx['claves'] if raiz(k) not in usados]
             if len(terminos) < 3:
                 return None
             if dificil:
@@ -1003,27 +1203,52 @@ class Biblioteca:
                     'opciones': opciones, 'correcta': opciones.index(foco),
                     'explicacion': f'{foco}: {definicion}'}
 
+        # Afirmaciones a partir de definiciones: se cambia la definición completa
+        if tipo in ('afirmacion', 'vf') and foco in ctx['dict_defs'] \
+                and foco not in ctx['presentes']:
+            definicion = ctx['dict_defs'][foco]
+            otras = [d for t, d in ctx['defs'] if t != foco]
+            if len(otras) < 3:
+                return None
+            if tipo == 'afirmacion':
+                falsas = rng.sample(otras, 3)
+                opciones = [f'{foco}: {d}' for d in falsas + [definicion]]
+                correcta = opciones[-1]
+                rng.shuffle(opciones)
+                return {**base, 'enunciado': '¿Cuál de estas afirmaciones es correcta?',
+                        'opciones': [recortar(o, 200) for o in opciones],
+                        'correcta': opciones.index(correcta),
+                        'explicacion': f'{foco}: {definicion}'}
+            verdadera = rng.random() < 0.5
+            texto = definicion if verdadera else rng.choice(otras)
+            return {**base, 'enunciado': f'¿Verdadero o falso?\n\n«{foco}: {recortar(texto, 240)}»',
+                    'opciones': ['Verdadero', 'Falso'], 'correcta': 0 if verdadera else 1,
+                    'explicacion': ('La afirmación es correcta tal como está.' if verdadera
+                                    else f'Lo correcto es: {foco}: {definicion}')}
+
         if tipo in ('completar_opc', 'afirmacion', 'vf', 'completar'):
             oracion = foco
             pres = ctx['presentes'][oracion]
-            respuesta = rng.choice(pres[:5])
+            respuesta, posicion = rng.choice(pres[:5])
+
+            def cambiar(nuevo):
+                return oracion[:posicion] + nuevo + oracion[posicion + len(respuesta):]
 
             if tipo == 'completar_opc':
-                falsos = self._distractores(respuesta, pres, ctx, 3)
+                falsos = self._distractores(respuesta, oracion, posicion, ctx, 3)
                 if len(falsos) < 3:
                     return None
                 opciones = falsos + [respuesta]
                 rng.shuffle(opciones)
-                hueco = reemplazar(oracion, respuesta, '_______')
-                return {**base, 'enunciado': f'Elige la palabra que completa:\n\n«{hueco}»',
+                return {**base, 'enunciado': f'Elige lo que completa la frase:\n\n«{cambiar("_______")}»',
                         'opciones': opciones, 'correcta': opciones.index(respuesta),
                         'explicacion': oracion}
 
             if tipo == 'afirmacion':
-                falsos = self._distractores(respuesta, pres, ctx, 3)
+                falsos = self._distractores(respuesta, oracion, posicion, ctx, 3)
                 if len(falsos) < 3:
                     return None
-                opciones = [oracion] + [reemplazar(oracion, respuesta, f) for f in falsos]
+                opciones = [oracion] + [cambiar(f) for f in falsos]
                 rng.shuffle(opciones)
                 return {**base, 'enunciado': '¿Cuál de estas afirmaciones es correcta?',
                         'opciones': [recortar(o, 200) for o in opciones],
@@ -1034,10 +1259,10 @@ class Biblioteca:
                 verdadera = rng.random() < 0.5
                 texto = oracion
                 if not verdadera:
-                    falso = self._distractores(respuesta, pres, ctx, 1)
+                    falso = self._distractores(respuesta, oracion, posicion, ctx, 1)
                     if not falso:
                         return None
-                    texto = reemplazar(oracion, respuesta, falso[0])
+                    texto = cambiar(falso[0])
                 return {**base, 'enunciado': f'¿Verdadero o falso?\n\n«{texto}»',
                         'opciones': ['Verdadero', 'Falso'],
                         'correcta': 0 if verdadera else 1,
@@ -1045,7 +1270,7 @@ class Biblioteca:
                                         if verdadera else 'Lo correcto es: ' + oracion)}
 
             # completar escribiendo
-            hueco = reemplazar(oracion, respuesta, '_______')
+            hueco = cambiar('_______')
             if ctx['dificultad'] == 'Fácil':
                 pista = (f'Pista: empieza con «{respuesta[0].upper()}» y tiene '
                          f'{len(respuesta)} letras.')
@@ -1054,7 +1279,7 @@ class Biblioteca:
             else:
                 pista = None
             return {**base, 'modo': 'texto',
-                    'enunciado': f'Escribe la palabra que falta:\n\n«{hueco}»',
+                    'enunciado': f'Escribe lo que falta:\n\n«{hueco}»',
                     'respuesta': respuesta, 'pista': pista, 'explicacion': oracion}
 
         if tipo == 'abierta':
