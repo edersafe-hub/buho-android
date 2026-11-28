@@ -66,7 +66,7 @@ private fun VistaConfiguracion(vm: BuhoViewModel) {
         if (vm.ocupado) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 CircularProgressIndicator(color = p.primario, modifier = Modifier.size(26.dp))
-                Text("  Preparando tu examen…", color = p.gris)
+                Text(if (vm.iaLista && vm.cfgTipo != RETO) "  Búho está preparando tu examen con IA…" else "  Preparando tu examen…", color = p.gris)
             }
         } else {
             BotonPrimario(if (vm.cfgTipo == RETO) "¡Empezar el reto!" else "Comenzar examen", { vm.iniciarExamen() }, Modifier.fillMaxWidth())

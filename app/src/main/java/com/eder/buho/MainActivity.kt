@@ -29,6 +29,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material3.AlertDialog
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -264,6 +269,15 @@ fun Principal(vm: BuhoViewModel) {
                             modifier = Modifier.padding(start = 12.dp))
                     }
                     Row(
+                        Modifier.fillMaxWidth().clickable { alcance.launch { cajon.close() }; vm.abrirIa() }
+                            .padding(horizontal = 24.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        IconoMenu("chat", Color.White)
+                        Text("Inteligencia artificial: " + if (vm.iaLista) "Sí" else "No", color = Color.White,
+                            modifier = Modifier.padding(start = 12.dp))
+                    }
+                    Row(
                         Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -331,6 +345,10 @@ fun Principal(vm: BuhoViewModel) {
         }
     }
 
+    if (vm.mostrarIa) {
+        DialogoIa(vm)
+    }
+
     if (verApariencia) {
         AlertDialog(
             onDismissRequest = { verApariencia = false },
@@ -353,4 +371,64 @@ fun Principal(vm: BuhoViewModel) {
             containerColor = p.superficie,
         )
     }
+}
+
+
+@Composable
+private fun DialogoIa(vm: BuhoViewModel) {
+    val p = LocalPaleta.current
+    val abrirEnlace = LocalUriHandler.current
+    var verClave by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = { vm.mostrarIa = false },
+        title = { Text("Inteligencia artificial (Groq)", color = p.tinta, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(
+                    "Con IA, Búho redacta tus exámenes y tarjetas a partir de tus documentos. " +
+                        "Es gratis y necesita internet; si no hay conexión o llegas al límite, " +
+                        "Búho usa su generador propio.",
+                    color = p.tinta, fontSize = 14.sp,
+                )
+                Separador(8.dp)
+                Text("1. Entra a console.groq.com/keys y crea tu cuenta (sin tarjeta).\n" +
+                    "2. Toca «Create API Key», copia la clave y pégala aquí.",
+                    color = p.gris, fontSize = 13.sp)
+                TextButton(onClick = {
+                    try { abrirEnlace.openUri("https://console.groq.com/keys") } catch (_: Exception) { }
+                }) { Text("Abrir la página de claves", color = p.primario) }
+                OutlinedTextField(
+                    value = vm.iaClave,
+                    onValueChange = { vm.iaClave = it },
+                    label = { Text("Clave de API de Groq") },
+                    singleLine = true,
+                    visualTransformation = if (verClave) VisualTransformation.None else PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = verClave, onCheckedChange = { verClave = it })
+                    Text("Mostrar clave", color = p.tinta, fontSize = 13.sp)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Usar IA para exámenes y tarjetas", color = p.tinta, fontSize = 14.sp,
+                        modifier = Modifier.weight(1f))
+                    Switch(checked = vm.iaActiva, onCheckedChange = { vm.iaActiva = it })
+                }
+                if (vm.iaMensaje.isNotEmpty()) {
+                    Separador(6.dp)
+                    Text(vm.iaMensaje, color = if (vm.iaMensajeOk) p.ok else p.rojo, fontSize = 13.sp)
+                }
+                Separador(6.dp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = { vm.probarIa() }, enabled = !vm.iaProbando) {
+                        Text(if (vm.iaProbando) "Probando…" else "Probar conexión", color = p.primario)
+                    }
+                    TextButton(onClick = { vm.quitarClaveIa() }) { Text("Quitar clave", color = p.rojo) }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { vm.guardarIa() }) { Text("Guardar", color = p.primario, fontWeight = FontWeight.Bold) } },
+        dismissButton = { TextButton(onClick = { vm.mostrarIa = false }) { Text("Cancelar", color = p.gris) } },
+        containerColor = p.superficie,
+    )
 }

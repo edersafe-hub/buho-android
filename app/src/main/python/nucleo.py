@@ -21,6 +21,11 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from datetime import date, datetime
 
+try:
+    import ia_groq            # inteligencia artificial con Groq (opcional)
+except ImportError:
+    ia_groq = None
+
 NOMBRE_AGENTE = 'Búho'
 CARPETA = os.path.dirname(os.path.abspath(__file__))
 ARCHIVO_PROGRESO = os.path.join(CARPETA, 'buho_progreso.json')   # motor.py lo cambia
@@ -993,11 +998,79 @@ class Biblioteca:
         elegidas = sorted(i for _p, i in sorted(puntajes, reverse=True)[:maximo])
         return [oraciones[i] for i in elegidas]
 
+    # ── inteligencia artificial (Groq) ─────────────────────────────
+    ia_activa = False                  # lo ajusta la interfaz según la configuración de IA
+
+    def tarjetas_ia_de(self, doc):
+        """Tarjetas que la IA ya hizo para este documento (si siguen vigentes)."""
+        if ia_groq is None:
+            return None
+        firma = ia_groq.firma_documento(doc.ruta)
+        guardado = getattr(self, '_cache_ia', {}).get(doc.ruta)
+        if guardado and guardado[0] == firma:
+            return guardado[1]
+        archivo = os.path.join(os.path.dirname(doc.ruta), '.tarjetas_ia.json')
+        entrada = ia_groq.cargar_cache(archivo).get(doc.nombre)
+        if not entrada or entrada.get('firma') != firma or not entrada.get('tarjetas'):
+            return None
+        tarjetas = [tuple(t) for t in entrada['tarjetas'] if len(t) == 2]
+        self._cache_ia = getattr(self, '_cache_ia', {})
+        self._cache_ia[doc.ruta] = (firma, tarjetas)
+        return tarjetas
+
+    def faltan_tarjetas_ia(self, docs=None):
+        return [d for d in (docs or self.documentos) if self.tarjetas_ia_de(d) is None]
+
+    def preparar_tarjetas_ia(self, ia, docs=None):
+        """Pide a la IA las tarjetas de los documentos que aún no las tienen.
+        Devuelve cuántos documentos se prepararon. Lanza ia_groq.ErrorIA si falla."""
+        hechos = 0
+        for doc in self.faltan_tarjetas_ia(docs):
+            material = ia_groq.material_de([(doc.nombre, doc.texto)], 8000)
+            if not material.strip():
+                continue
+            tarjetas = ia.tarjetas(material, 20 if len(doc.texto) > 3000 else 12)
+            if not tarjetas:
+                continue
+            archivo = os.path.join(os.path.dirname(doc.ruta), '.tarjetas_ia.json')
+            cache = ia_groq.cargar_cache(archivo)
+            cache[doc.nombre] = {'firma': ia_groq.firma_documento(doc.ruta),
+                                 'tarjetas': [list(t) for t in tarjetas]}
+            ia_groq.guardar_cache(archivo, cache)
+            self._cache_ia = getattr(self, '_cache_ia', {})
+            self._cache_ia[doc.ruta] = (ia_groq.firma_documento(doc.ruta), tarjetas)
+            hechos += 1
+        return hechos
+
+    def generar_examen_ia(self, ia, docs=None, n=10, tipo_examen='Mixto',
+                          dificultad='Normal', vistas=(), fallos=(), evitar=()):
+        """Examen redactado por la IA con el material del tema. Si la IA da menos
+        preguntas de las pedidas, se completan con el generador propio."""
+        docs = docs or self.documentos
+        permitidos = TIPOS_EXAMEN.get(tipo_examen, TIPOS_EXAMEN['Mixto'])
+        cuantas = min(n, ia_groq.MAX_PREGUNTAS_IA)
+        material = ia_groq.material_de([(d.nombre, d.texto) for d in docs],
+                                       9000 if cuantas <= 10 else 6000)
+        preguntas = ia.examen(material, cuantas, permitidos, dificultad,
+                              reforzar=[f for f in fallos if len(f) <= 80], evitar=evitar)
+        if len(preguntas) < n:
+            preguntas += self.generar_examen(docs, n - len(preguntas), tipo_examen,
+                                             dificultad, vistas, fallos)
+        return preguntas
+
     # ── tarjetas de repaso ─────────────────────────────────────────
     def tarjetas(self, docs=None):
         docs = docs or self.documentos
-        tarjetas = quitar_duplicadas([(t, d) for doc in docs for t, d in doc.tarjetas])
-        if len(tarjetas) < 6:          # complementar con ideas sobre conceptos clave
+        con_ia, locales = [], []
+        for doc in docs:
+            hechas = self.tarjetas_ia_de(doc) if self.ia_activa else None
+            if hechas:
+                con_ia += hechas
+            else:
+                locales.append(doc)
+        tarjetas = quitar_duplicadas(con_ia + [(t, d) for doc in locales for t, d in doc.tarjetas])
+        docs = locales
+        if docs and len(tarjetas) < 6:          # complementar con ideas sobre conceptos clave
             usadas = {normalizar(d) for _t, d in tarjetas}
             for clave in self.palabras_clave(docs, 25):
                 if any(raiz(clave) in {raiz(p) for p in palabras(t)} for t, _ in tarjetas):

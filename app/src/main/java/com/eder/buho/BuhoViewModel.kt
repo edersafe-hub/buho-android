@@ -80,6 +80,8 @@ class BuhoViewModel(app: Application) : AndroidViewModel(app), TextToSpeech.OnIn
             val saludo = llamar("saludo_inicial")
             agregarBot(saludo.optString("texto"))
             listo = true
+            iaLista = r.optJSONObject("ia")?.optBoolean("lista") ?: false
+            prepararTarjetasIa()
             pantalla = if (estado.nombre != null && estado.temas.isEmpty()) Pantalla.TEMAS else Pantalla.CHAT
         }
         try {
@@ -228,6 +230,7 @@ class BuhoViewModel(app: Application) : AndroidViewModel(app), TextToSpeech.OnIn
                 irA(destino)
             }
             accion == "salir" -> solicitud = Solicitud("salir")
+            accion == "ia" -> abrirIa()
             accion in setOf("nombre", "tema_cambiado", "apariencia", "voz") -> refrescarEstado()
             accion == "crear_tema" -> {
                 delay(300)
@@ -358,6 +361,7 @@ class BuhoViewModel(app: Application) : AndroidViewModel(app), TextToSpeech.OnIn
             pantalla = Pantalla.CHAT
             agregarBot(r.optString("mensaje"))
             animar("feliz")
+            prepararTarjetasIa()
         }
     }
 
@@ -374,6 +378,7 @@ class BuhoViewModel(app: Application) : AndroidViewModel(app), TextToSpeech.OnIn
             estado = leerEstado(r.getJSONObject("estado"))
             agregarBot(r.optString("mensaje"))
             aviso("Documentos", "Tema actualizado.")
+            prepararTarjetasIa()
         }
     }
 
@@ -393,6 +398,7 @@ class BuhoViewModel(app: Application) : AndroidViewModel(app), TextToSpeech.OnIn
                 agregarBot(r.optString("mensaje"))
                 reiniciarExamenVista()
                 cartas.clear()
+                prepararTarjetasIa()
             }
             pantalla = Pantalla.CHAT
         }
@@ -529,6 +535,8 @@ class BuhoViewModel(app: Application) : AndroidViewModel(app), TextToSpeech.OnIn
             ocupado = true
             val r = llamar("generar_examen", cfgTipo, cfgDificultad, cfgNumero, cfgDoc)
             ocupado = false
+            val avisoIa = r.optString("aviso_ia")
+            if (avisoIa.isNotEmpty()) aviso("Examen sin IA", avisoIa)
             if (r.has("error")) {
                 aviso("Modo examen", r.getString("error"))
                 return@launch
@@ -981,6 +989,107 @@ class BuhoViewModel(app: Application) : AndroidViewModel(app), TextToSpeech.OnIn
         viewModelScope.launch {
             val ok = withContext(Dispatchers.IO) { Pdf.progreso(contexto, destino, datos, titulo) }
             aviso("PDF", if (ok) "Reporte guardado en PDF." else "No pude crear el PDF.")
+        }
+    }
+
+    // ── inteligencia artificial (Groq) ─────────────────────────────
+    var mostrarIa by mutableStateOf(false)
+    var iaClave by mutableStateOf("")
+    var iaActiva by mutableStateOf(true)
+    var iaLista by mutableStateOf(false)
+        private set
+    var iaMensaje by mutableStateOf("")
+        private set
+    var iaMensajeOk by mutableStateOf(true)
+        private set
+    var iaProbando by mutableStateOf(false)
+        private set
+    private var sondeoTarjetas: Job? = null
+
+    fun abrirIa() {
+        viewModelScope.launch {
+            val clave = llamar("ia_clave")
+            val e = llamar("ia_estado")
+            iaClave = clave.optString("clave")
+            iaActiva = e.optBoolean("activa", true)
+            iaLista = e.optBoolean("lista")
+            iaMensaje = ""
+            mostrarIa = true
+        }
+    }
+
+    private suspend fun guardarConfigIa() {
+        val e = llamar("ia_configurar", iaClave.trim(), iaActiva)
+        iaLista = e.optBoolean("lista")
+    }
+
+    fun guardarIa() {
+        viewModelScope.launch {
+            guardarConfigIa()
+            mostrarIa = false
+            if (iaLista) {
+                aviso("IA activada", "Los próximos exámenes y tarjetas los preparará la IA.")
+                prepararTarjetasIa()
+            } else {
+                aviso("IA apagada", "Búho usará su generador propio.")
+            }
+            cargarInfoRepaso()
+        }
+    }
+
+    fun probarIa() {
+        if (iaProbando) return
+        if (iaClave.isBlank()) {
+            iaMensaje = "Primero pega tu clave."
+            iaMensajeOk = false
+            return
+        }
+        viewModelScope.launch {
+            iaProbando = true
+            iaMensaje = "Probando conexión con Groq…"
+            iaMensajeOk = true
+            guardarConfigIa()
+            val r = llamar("ia_probar")
+            iaProbando = false
+            iaMensajeOk = r.optBoolean("ok")
+            iaMensaje = r.optString("mensaje", r.optString("error"))
+        }
+    }
+
+    fun quitarClaveIa() {
+        iaClave = ""
+        viewModelScope.launch {
+            guardarConfigIa()
+            iaMensaje = "Clave borrada. Búho usará su generador propio."
+            iaMensajeOk = true
+        }
+    }
+
+    /** Pide en segundo plano las tarjetas con IA del tema activo y avisa cuando estén. */
+    fun prepararTarjetasIa() {
+        viewModelScope.launch {
+            val r = llamar("ia_preparar_tarjetas")
+            iaLista = r.optBoolean("lista")
+            val enCurso = r.optJSONObject("tarjetas")?.optBoolean("en_curso") ?: false
+            if (!enCurso || sondeoTarjetas?.isActive == true) return@launch
+            sondeoTarjetas = viewModelScope.launch {
+                repeat(80) {
+                    delay(3000)
+                    val a = llamar("ia_aviso_tarjetas")
+                    if (a.optBoolean("listo")) {
+                        val hechos = a.optInt("hechos")
+                        val error = a.optString("error")
+                        if (hechos > 0) {
+                            aviso("Tarjetas con IA listas", "La IA preparó las tarjetas de $hechos documento(s).")
+                        } else if (error.isNotEmpty()) {
+                            aviso("IA no disponible", error)
+                        }
+                        cargarInfoRepaso()
+                        return@launch
+                    }
+                    if (!a.optBoolean("en_curso")) return@launch
+                }
+            }
         }
     }
 }

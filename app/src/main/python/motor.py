@@ -24,6 +24,7 @@ from datetime import date, datetime, timedelta
 from functools import wraps
 
 import nucleo as N
+import ia_groq
 
 CARPETA_CODIGO = os.path.dirname(os.path.abspath(__file__))
 RETO = 'Reto contra el reloj'
@@ -166,6 +167,9 @@ def iniciar(carpeta_datos):
     _estado['base'] = cargar_agente_base(os.path.join(CARPETA_CODIGO, 'agente_base.py'))
     _estado['progreso'] = N.cargar_progreso()
     _estado['bibliotecas'] = {}
+    _estado['ia'] = ia_groq.IA(os.path.join(carpeta_datos, 'buho_ia.json'))
+    _estado['ia_tarjetas'] = {'en_curso': False, 'hechos': 0, 'error': '', 'aviso': False}
+    N.Biblioteca.ia_activa = _estado['ia'].disponible
     for tema in P()['temas']:
         _cargar_tema(tema)
     return _estado_dict()
@@ -181,7 +185,7 @@ def _estado_dict():
             'tema_color': tema['color'] if tema else None,
             'temas': [_resumen_tema(t) for t in P()['temas']], 'documentos': docs,
             'colores': N.COLORES_TEMA, 'apariencias': APARIENCIAS,
-            'tipos_examen': list(N.TIPOS_EXAMEN)}
+            'tipos_examen': list(N.TIPOS_EXAMEN), 'ia': _ia_dict()}
 
 
 @_api
@@ -688,6 +692,16 @@ def responder(original):
         _guardar()
         return r(f'Listo, ahora te llamaré {P()["nombre"]}.', 'nombre', nombre=P()['nombre'])
 
+    if t.strip() in ('ia', 'inteligencia artificial', 'groq') or \
+            b.tiene(t, 'configurar ia', 'activar ia', 'usar ia'):
+        if _ia_lista():
+            return {'texto': 'La IA (Groq) está activa: redacta tus exámenes y tarjetas. '
+                             'Te abro la configuración por si quieres cambiar algo.',
+                    'accion': 'ia', 'datos': {}}
+        return {'texto': 'La IA está apagada. Te abro la configuración: pega tu clave '
+                         'gratuita de Groq y Búho redactará tus exámenes y tarjetas con IA.',
+                'accion': 'ia', 'datos': {}}
+
     if b.tiene(t, 'ocr', 'leer imágenes', 'leer imagenes', 'lees imágenes', 'lees imagenes',
                'reconocimiento de texto'):
         if N.motor_ocr():
@@ -885,8 +899,23 @@ def generar_examen(tipo, dificultad, n, nombre_doc):
     if not _hay_material():
         return {'error': _pide_material()}
     reto = tipo == RETO
-    preguntas = _bib().generar_examen(_docs(nombre_doc), 40 if reto else int(n), tipo,
-                                      dificultad, tema['vistas'], tema['fallos'])
+    aviso_ia = ''
+    con_ia = False
+    if not reto and _ia_lista():
+        try:
+            preguntas = _bib().generar_examen_ia(
+                _ia(), _docs(nombre_doc), int(n), tipo, dificultad, tema['vistas'],
+                tema['fallos'], tema.get('ultimas_ia', []))
+            hechas = [p['enunciado'][:90] for p in preguntas if p.get('ia')]
+            con_ia = bool(hechas)
+            tema['ultimas_ia'] = (tema.get('ultimas_ia', []) + hechas)[-40:]
+        except ia_groq.ErrorIA as error:
+            aviso_ia = str(error)
+            preguntas = _bib().generar_examen(_docs(nombre_doc), int(n), tipo, dificultad,
+                                              tema['vistas'], tema['fallos'])
+    else:
+        preguntas = _bib().generar_examen(_docs(nombre_doc), 40 if reto else int(n), tipo,
+                                          dificultad, tema['vistas'], tema['fallos'])
     if not preguntas:
         return {'error': f'Con este material no alcanzo a armar un examen de tipo «{tipo}». '
                          'Prueba otro tipo o agrega más documentos al tema.'}
@@ -894,7 +923,7 @@ def generar_examen(tipo, dificultad, n, nombre_doc):
     tiempo = 0
     return {'preguntas': [_limpiar_pregunta(p) for p in preguntas], 'reto': reto,
             'segundos_reto': 120 if reto else 0, 'tiempo_dificil': N.TIEMPO_DIFICIL,
-            'tiempo': tiempo}
+            'tiempo': tiempo, 'con_ia': con_ia, 'aviso_ia': aviso_ia}
 
 
 @_api
@@ -1299,3 +1328,85 @@ def reiniciar_progreso(tid):
         P()['actividad'] = {}
     _guardar()
     return {'ok': True}
+
+
+# ════════════════════════════════════════════════════════════════════
+# Inteligencia artificial (Groq)
+# ════════════════════════════════════════════════════════════════════
+
+def _ia():
+    return _estado.get('ia')
+
+
+def _ia_lista():
+    return bool(_ia() and _ia().disponible)
+
+
+def _ia_dict():
+    ia = _ia()
+    datos = ia.estado() if ia else {'clave_guardada': False, 'activa': False}
+    datos['lista'] = _ia_lista()
+    datos['pagina_claves'] = ia_groq.PAGINA_CLAVES
+    datos['tarjetas'] = dict(_estado.get('ia_tarjetas', {}))
+    return datos
+
+
+@_api
+def ia_estado():
+    return _ia_dict()
+
+
+@_api
+def ia_configurar(clave, activa):
+    _ia().configurar(clave, bool(activa))
+    N.Biblioteca.ia_activa = _ia_lista()
+    return _ia_dict()
+
+
+@_api
+def ia_clave():
+    return {'clave': _ia().config.get('clave', '')}
+
+
+def ia_probar():
+    """Sin el candado del motor: la prueba puede tardar y no debe bloquear lo demás."""
+    try:
+        texto = _ia().probar()
+        resultado = {'ok': True, 'mensaje': 'Conexión correcta. La IA dice: ' + texto}
+    except ia_groq.ErrorIA as error:
+        resultado = {'ok': False, 'mensaje': str(error)}
+    return json.dumps(resultado, ensure_ascii=False)
+
+
+@_api
+def ia_preparar_tarjetas():
+    """Pide en segundo plano las tarjetas con IA de los documentos del tema activo."""
+    estado = _estado['ia_tarjetas']
+    tema = _activo()
+    if not _ia_lista() or not tema or estado['en_curso']:
+        return _ia_dict()
+    bib = _bib()
+    if not bib.faltan_tarjetas_ia():
+        return _ia_dict()
+    estado.update(en_curso=True, hechos=0, error='', aviso=False)
+
+    def tarea():
+        try:
+            hechos, error = bib.preparar_tarjetas_ia(_ia()), ''
+        except ia_groq.ErrorIA as e:
+            hechos, error = 0, str(e)
+        except Exception as e:                        # nunca tumbar la app
+            hechos, error = 0, f'No se pudieron preparar las tarjetas ({e}).'
+        estado.update(en_curso=False, hechos=hechos, error=error, aviso=True)
+    threading.Thread(target=tarea, daemon=True).start()
+    return _ia_dict()
+
+
+@_api
+def ia_aviso_tarjetas():
+    """Devuelve (una sola vez) el resultado de la última preparación de tarjetas."""
+    estado = _estado['ia_tarjetas']
+    if estado['en_curso'] or not estado['aviso']:
+        return {'listo': False, 'en_curso': estado['en_curso']}
+    estado['aviso'] = False
+    return {'listo': True, 'hechos': estado['hechos'], 'error': estado['error']}
